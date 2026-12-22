@@ -1,0 +1,83 @@
+name: Fix Jarvis
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Open the zip
+        run: |
+          for z in *.zip; do
+            if [ -f "$z" ]; then unzip -n -q "$z" -x '*.apk' '*/build/*' '*.github/*'; fi
+          done
+      - name: Apply fixes
+        run: |
+          python3 - <<'EOF'
+          import re, sys, pathlib
+          files = [p for p in pathlib.Path('.').rglob('*.kt') if 'class JarvisVisionService' in p.read_text()]
+          if not files: sys.exit('Kotlin source not found in this repository')
+          path = files[0]
+          s = path.read_text()
+
+          def sub(name, pattern, new):
+              global s
+              s, n = re.subn(pattern, lambda m: new, s, count=1)
+              if n == 0: sys.exit('Could not apply: ' + name)
+
+          # 1. Ask for permissions instead of crashing
+          sub('permission check', r'ContextCompat\.startForegroundService\(this, intent\)',
+              'val needed = arrayOf(android.Manifest.permission.CAMERA, android.Manifest.permission.RECORD_AUDIO)\n'
+              'if (needed.all { checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }) '
+              'ContextCompat.startForegroundService(this, intent) else permissionLauncher.launch(needed)')
+
+          # 2. Voice commands match whole words only
+          sub('voice words', r'if \(cmd\.isBlank\(\)\) return',
+              'if (cmd.isBlank()) return\n'
+              '        val words = cmd.split(" ").toSet()\n'
+              '        fun said(w: String) = w in words || (w == "recent" && "recents" in words) || (w == "notification" && "notifications" in words)')
+          s = s.replace('cmd.contains(', 'said(')
+
+          # 3. Camera switch works while running
+          sub('camera switch', r'startCameraX\(\)(?=\s+startVoiceControl\(\))',
+              'lifecycleScope.launch { JarvisStateHub.cameraModeState.collect { startCameraX() } }')
+
+          # 4. Handle row padding in camera frames
+          sub('frame copy', r'val bitmapBuffer = Bitmap\.createBitmap\([\s\S]*?copyPixelsFromBuffer\(imageProxy\.planes\[0\]\.buffer\)',
+              'val bitmapBuffer = imageProxy.toBitmap()')
+
+          # 5. No rapid speech restart loop
+          sub('speech retry', r'override fun onError\(error: Int\) \{ restartListening\(\) \}',
+              'override fun onError(error: Int) { if (error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) '
+              'Handler(Looper.getMainLooper()).postDelayed({ restartListening() }, 1000L) }')
+
+          # 6. Thread-safe telemetry
+          sub('telemetry', r'_telemetry\.value = block\(_telemetry\.value\)', '_telemetry.update(block)')
+          sub('import', r'import kotlinx\.coroutines\.launch',
+              'import kotlinx.coroutines.flow.update\nimport kotlinx.coroutines.launch')
+          path.write_text(s)
+          EOF
+      - name: Stage source files
+        run: git add -A
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build APK
+        run: |
+          cd "$(dirname "$(find . -name 'settings.gradle*' | head -1)")"
+          if [ -f gradlew ]; then sh gradlew assembleDebug; else gradle assembleDebug; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: '**/*-debug.apk'
+      - name: Save the fixed code
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git commit -m "Fix crash, voice commands, camera switch"
+          git push
