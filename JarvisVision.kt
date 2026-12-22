@@ -36,7 +36,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -209,6 +212,12 @@ object JarvisStateHub {
     var cameraMode = CameraMode.FRONT_UNIFIED
     var controlMode = ControlMode.HYBRID
     @Volatile var recenter = false
+    @Volatile var preview = false
+    @Volatile var leftClosed = false
+    @Volatile var rightClosed = false
+    @Volatile var faceSeen: FaceLandmarkerResult? = null
+    @Volatile var handsSeen: HandLandmarkerResult? = null
+    val frame = MutableStateFlow<Bitmap?>(null)
     @Volatile var flipVertical = false
     var isServiceRunning = MutableStateFlow(false)
     var accessibilityServiceInstance: JarvisAccessibilityService? = null
@@ -289,6 +298,16 @@ class GestureAndGazeProcessor(
     private val cursorSmoother = PointSmoother(alpha = 0.28f)
     private val gazeSmoother = PointSmoother(alpha = 0.18f)
 
+    private var sumP = 0f
+    private var sumL = 0f
+    private var sumR = 0f
+    private var curX = screenWidth / 2f
+    private var curY = screenHeight / 2f
+    private var closeStart = 0L
+    private var both = 0
+    private var onlyL = 0
+    private var onlyR = 0
+    private var edgeStart = 0L
     private var frames = 0
     private var sumH = 0f
     private var sumV = 0f
@@ -450,68 +469,80 @@ class GestureAndGazeProcessor(
         val rightEyeTop = lm[386]
         val rightEyeBottom = lm[374]
 
-        val leftW = max(0.001f, abs(leftEyeInner.x() - leftEyeOuter.x()))
-        val rightW = max(0.001f, abs(rightEyeOuter.x() - rightEyeInner.x()))
-        // Blink: keep the last cursor position
-        if ((leftEyeBottom.y() - leftEyeTop.y()) / leftW < 0.15f) return
+        // MediaPipe: the 33/133 eye is the user's RIGHT eye, 362/263 is the LEFT
+        val wR = max(0.001f, abs(leftEyeInner.x() - leftEyeOuter.x()))
+        val wL = max(0.001f, abs(rightEyeOuter.x() - rightEyeInner.x()))
+        val openR = (leftEyeBottom.y() - leftEyeTop.y()) / (wR * 0.75f)
+        val openL = (rightEyeBottom.y() - rightEyeTop.y()) / (wL * 0.75f)
+        val h = ((leftIris.x() - leftEyeOuter.x()) / wR + (rightIris.x() - rightEyeInner.x()) / wL) / 2f
+        val v = ((leftIris.y() - (leftEyeOuter.y() + leftEyeInner.y()) / 2f) / (wR * 0.75f) +
+                (rightIris.y() - (rightEyeOuter.y() + rightEyeInner.y()) / 2f) / (wL * 0.75f)) / 2f
+        val pitch = (lm[1].y() - lm[10].y()) / max(0.001f, lm[152].y() - lm[10].y())
 
-        val h = ((leftIris.x() - leftEyeOuter.x()) / leftW + (rightIris.x() - rightEyeInner.x()) / rightW) / 2f
-        // Positive = looking down. Eye corners stay still, eyelids do not. 0.75 = frame width/height
-        val v = ((leftIris.y() - (leftEyeOuter.y() + leftEyeInner.y()) / 2f) / (leftW * 0.75f) +
-                (rightIris.y() - (rightEyeOuter.y() + rightEyeInner.y()) / 2f) / (rightW * 0.75f)) / 2f
-
-        if (JarvisStateHub.recenter) { frames = 0; sumH = 0f; sumV = 0f; JarvisStateHub.recenter = false }
+        if (JarvisStateHub.recenter) {
+            frames = 0; sumH = 0f; sumV = 0f; sumP = 0f; sumL = 0f; sumR = 0f
+            JarvisStateHub.recenter = false
+        }
         if (frames < 20) {
-            sumH += h; sumV += v; frames++
-            JarvisStateHub.updateTelemetry { it.copy(activeAction = "Look at screen centre...") }
-            if (frames == 20) JarvisStateHub.updateTelemetry { it.copy(activeAction = "Eyes centred") }
+            if (openL > 0.15f && openR > 0.15f) {
+                sumH += h; sumV += v; sumP += pitch; sumL += openL; sumR += openR; frames++
+                onActionText(if (frames < 20) "Look at centre, eyes open..." else "Ready")
+                curX = screenWidth / 2f; curY = screenHeight / 2f
+            }
             return
         }
-        val sign = if (JarvisStateHub.flipVertical) -1f else 1f
-        val mappedX = (0.5f - (h - sumH / 20f) / 0.30f).coerceIn(0f, 1f) * screenWidth
-        val mappedY = (0.5f + sign * (v - sumV / 20f) / 0.14f).coerceIn(0f, 1f) * screenHeight
 
-        val (smoothGazeX, smoothGazeY) = gazeSmoother.filter(mappedX, mappedY)
-
-        JarvisStateHub.updateTelemetry {
-            it.copy(
-                gazeX = smoothGazeX,
-                gazeY = smoothGazeY,
-                isGazeDetected = true
-            )
-        }
-
-        // In GAZE_ONLY mode or HYBRID mode when no hand is visible, gaze moves the cursor
-        val isHandVisible = JarvisStateHub.telemetry.value.isHandDetected
-        if (JarvisStateHub.controlMode == ControlMode.GAZE_ONLY ||
-            (JarvisStateHub.controlMode == ControlMode.HYBRID && !isHandVisible)
-        ) {
-            onCursorMove(smoothGazeX, smoothGazeY, false)
-            handleGazeDwell(smoothGazeX, smoothGazeY)
-        } else {
-            JarvisStateHub.updateTelemetry { it.copy(dwellProgress = 0f) }
-        }
-    }
-
-    private fun handleGazeDwell(gx: Float, gy: Float) {
+        val closedL = openL < sumL / 20f * 0.55f
+        val closedR = openR < sumR / 20f * 0.55f
+        JarvisStateHub.leftClosed = closedL
+        JarvisStateHub.rightClosed = closedR
+        JarvisStateHub.updateTelemetry { it.copy(isGazeDetected = true) }
         val now = System.currentTimeMillis()
-        val dist = hypot(gx - lastGazeAnchorX, gy - lastGazeAnchorY)
 
-        if (dist > dwellRadiusPx) {
-            lastGazeAnchorX = gx
-            lastGazeAnchorY = gy
-            gazeFocusStart = now
-            JarvisStateHub.updateTelemetry { it.copy(dwellProgress = 0f) }
-        } else {
-            val elapsed = now - gazeFocusStart
-            val progress = (elapsed.toFloat() / dwellDurationMs).coerceIn(0f, 1f)
-            JarvisStateHub.updateTelemetry { it.copy(dwellProgress = progress) }
-
-            if (elapsed >= dwellDurationMs && JarvisStateHub.controlMode == ControlMode.GAZE_ONLY) {
-                onPinchClick(gx, gy)
-                onActionText("Gaze Dwell Click")
-                gazeFocusStart = now + 500L // cooldown
+        if (closedL || closedR) {
+            if (closeStart == 0L) { closeStart = now; both = 0; onlyL = 0; onlyR = 0 }
+            if (closedL && closedR) both++ else if (closedL) onlyL++ else onlyR++
+            return // cursor stays still while an eye is closed
+        }
+        if (closeStart != 0L) {
+            val held = now - closeStart
+            closeStart = 0L
+            // Natural blinks are shorter than 0.35 s and are ignored
+            if (held in 350L..2000L) {
+                val service = JarvisStateHub.accessibilityServiceInstance
+                if (both >= onlyL && both >= onlyR) {
+                    onPinchClick(curX, curY); onActionText("Click")
+                } else if (onlyL > onlyR) {
+                    service?.executeGlobalAction("BACK"); onActionText("Left wink: Back")
+                } else {
+                    service?.swipeForward(screenWidth, screenHeight); onActionText("Right wink: Swipe left")
+                }
             }
+            return
+        }
+
+        if (JarvisStateHub.controlMode == ControlMode.HAND_ONLY ||
+            (JarvisStateHub.controlMode == ControlMode.HYBRID && JarvisStateHub.telemetry.value.isHandDetected)) return
+
+        // Floating cursor: look (or tilt head) away from centre to push it
+        val sign = if (JarvisStateHub.flipVertical) -1f else 1f
+        val nx = -(h - sumH / 20f) / 0.10f
+        val ny = sign * (v - sumV / 20f) / 0.05f + (pitch - sumP / 20f) / 0.05f
+        fun speed(n: Float): Float {
+            val push = (abs(n) - 0.25f).coerceIn(0f, 1.2f)
+            return (if (n < 0) -push else push) * screenWidth * 0.045f
+        }
+        curX = (curX + speed(nx)).coerceIn(0f, screenWidth.toFloat())
+        curY = (curY + speed(ny)).coerceIn(0f, screenHeight.toFloat())
+        onCursorMove(curX, curY, false)
+
+        // Hold the cursor at the top or bottom edge to scroll
+        val edge = if (curY < screenHeight * 0.06f) "DOWN" else if (curY > screenHeight * 0.94f) "UP" else ""
+        if (edge.isEmpty()) edgeStart = now
+        else if (now - edgeStart > 900L) {
+            JarvisStateHub.accessibilityServiceInstance?.performSwipe(edge, screenWidth, screenHeight)
+            onActionText("Edge scroll")
+            edgeStart = now
         }
     }
 }
@@ -647,6 +678,12 @@ class JarvisAccessibilityService : AccessibilityService() {
         dispatchGesture(gesture, null, null)
     }
 
+    fun swipeForward(w: Int, h: Int) {
+        val path = Path().apply { moveTo(w * 0.85f, h / 2f); lineTo(w * 0.15f, h / 2f) }
+        dispatchGesture(GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 250)).build(), null, null)
+    }
+
     fun executeGlobalAction(action: String) {
         when (action) {
             "HOME" -> performGlobalAction(GLOBAL_ACTION_HOME)
@@ -773,6 +810,7 @@ class JarvisVisionService : LifecycleService() {
                 .setMinHandDetectionConfidence(0.55f)
                 .setMinTrackingConfidence(0.55f)
                 .setResultListener { result, _ ->
+                    JarvisStateHub.handsSeen = result
                     gestureProcessor?.processHands(result, mirrorX = JarvisStateHub.cameraMode != CameraMode.REAR_HANDS_ONLY)
                 }
                 .build()
@@ -788,6 +826,7 @@ class JarvisVisionService : LifecycleService() {
                 .setNumFaces(1)
                 .setMinFaceDetectionConfidence(0.5f)
                 .setResultListener { result, _ ->
+                    JarvisStateHub.faceSeen = result
                     gestureProcessor?.processFaceGaze(result)
                 }
                 .build()
@@ -848,11 +887,49 @@ class JarvisVisionService : LifecycleService() {
             if (JarvisStateHub.cameraMode != CameraMode.REAR_HANDS_ONLY) {
                 faceLandmarker?.detectAsync(mpImage, timestampMs)
             }
+            if (JarvisStateHub.preview) JarvisStateHub.frame.value = annotate(rotatedBitmap)
         } catch (e: Exception) {
             Log.e("JarvisVision", "Frame analysis error", e)
         } finally {
             imageProxy.close()
         }
+    }
+
+    // Mirrored camera picture with coloured fingers and eye state
+    private fun annotate(src: Bitmap): Bitmap {
+        val m = Matrix().apply { setScale(-0.75f, 0.75f) }
+        val out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true).copy(Bitmap.Config.ARGB_8888, true)
+        val c = Canvas(out)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 4f; textSize = out.width / 18f }
+        fun x(v: Float) = (1f - v) * out.width
+        fun y(v: Float) = v * out.height
+        // thumb, index, middle, ring, little
+        val colors = intArrayOf(0xFFFF5252.toInt(), 0xFFFFD740.toInt(), 0xFF69F0AE.toInt(), 0xFF40C4FF.toInt(), 0xFFE040FB.toInt())
+        JarvisStateHub.handsSeen?.landmarks()?.forEach { hand ->
+            for (f in 0..4) {
+                paint.color = colors[f]
+                var prev = hand[0]
+                for (k in f * 4 + 1..f * 4 + 4) {
+                    c.drawLine(x(prev.x()), y(prev.y()), x(hand[k].x()), y(hand[k].y()), paint)
+                    c.drawCircle(x(hand[k].x()), y(hand[k].y()), 5f, paint)
+                    prev = hand[k]
+                }
+            }
+        }
+        JarvisStateHub.faceSeen?.faceLandmarks()?.firstOrNull()?.let { face ->
+            paint.color = 0x66FFFFFF
+            face.forEach { c.drawCircle(x(it.x()), y(it.y()), 1f, paint) }
+            fun eye(ids: IntArray, closed: Boolean) {
+                paint.color = if (closed) android.graphics.Color.RED else android.graphics.Color.GREEN
+                ids.forEach { c.drawCircle(x(face[it].x()), y(face[it].y()), 4f, paint) }
+            }
+            eye(intArrayOf(33, 133, 159, 145, 160, 144, 158, 153), JarvisStateHub.rightClosed)
+            eye(intArrayOf(362, 263, 386, 374, 385, 380, 387, 373), JarvisStateHub.leftClosed)
+        }
+        paint.color = android.graphics.Color.WHITE
+        c.drawText("L: " + if (JarvisStateHub.leftClosed) "closed" else "open", 12f, out.height - 16f, paint)
+        c.drawText("R: " + if (JarvisStateHub.rightClosed) "closed" else "open", out.width * 0.6f, out.height - 16f, paint)
+        return out
     }
 
     // --- VOICE COMMANDS ---
@@ -1117,6 +1194,14 @@ fun JarvisDashboardScreen(
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Jarvis", color = Color.White, fontSize = 36.sp, fontWeight = FontWeight.Light)
+                val frame by JarvisStateHub.frame.collectAsState()
+                DisposableEffect(Unit) {
+                    JarvisStateHub.preview = true
+                    onDispose { JarvisStateHub.preview = false }
+                }
+                if (isRunning) frame?.let {
+                    Image(it.asImageBitmap(), "Camera view", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+                }
                 Panel {
                     Text(if (isRunning) telemetry.activeAction else "Off", color = cyan, fontSize = 22.sp)
                     Text("You said: ${telemetry.lastVoiceCommand}", color = Color.White)
