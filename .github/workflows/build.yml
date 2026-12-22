@@ -1,18 +1,29 @@
-name: Build APK
-on: [push, workflow_dispatch]
+name: Build Jarvis
+on: workflow_dispatch
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Unzip and use new code
+        run: |
+          for z in *.zip; do [ -f "$z" ] && unzip -n -q "$z" -x '*.apk' '*/build/*' '*.github/*'; done
+          python3 - <<'PY'
+          import pathlib, shutil
+          new = pathlib.Path('JarvisVision.kt')
+          old = [p for p in pathlib.Path('.').rglob('*.kt') if p != new and 'class JarvisVisionService' in p.read_text()]
+          assert old, 'source not found'
+          shutil.move(new, old[0])
+          for m in pathlib.Path('.').rglob('src/main/AndroidManifest.xml'):
+              t = m.read_text()
+              if '<queries>' not in t:
+                  q = '<queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>\n'
+                  m.write_text(t.replace('<application', q + '<application', 1))
+          PY
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
-      - run: unzip JarvisVision.zip
-      - run: gradle assembleDebug
-        working-directory: JarvisVision
+      - run: cd "$(dirname "$(find . -name 'settings.gradle*' | head -1)")" && gradle assembleDebug
       - uses: actions/upload-artifact@v4
-        with:
-          name: jarvis-vision-apk
-          path: JarvisVision/app/build/outputs/apk/debug/app-debug.apk
+        with: { name: jarvis-apk, path: '**/*-debug.apk' }
