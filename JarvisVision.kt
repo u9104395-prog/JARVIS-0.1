@@ -22,6 +22,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.DisplayMetrics
 import android.util.Log
+import android.speech.tts.TextToSpeech
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -46,6 +47,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -224,7 +226,12 @@ object JarvisStateHub {
     var cameraMode = CameraMode.FRONT_UNIFIED
     var controlMode = ControlMode.HYBRID
     @Volatile var recenter = false
+    @Volatile var stranger = false
+    @Volatile var paused = false
+    @Volatile var keyboard = false
+    val speaking = MutableStateFlow(false)
     @Volatile var calibrating = false
+    @Volatile var micOn = false
     @Volatile var calibText = ""
     @Volatile var preview = false
     @Volatile var leftClosed = false
@@ -309,7 +316,8 @@ class GestureAndGazeProcessor(
     private val onPinchClick: (x: Float, y: Float) -> Unit,
     private val onSwipe: (direction: String) -> Unit,
     private val onTwoHandAction: (action: String) -> Unit,
-    private val onActionText: (String) -> Unit
+    private val onActionText: (String) -> Unit,
+    private val prefs: android.content.SharedPreferences
 ) {
     private val cursorSmoother = PointSmoother(alpha = 0.28f)
     private val gazeSmoother = PointSmoother(alpha = 0.18f)
@@ -334,17 +342,17 @@ class GestureAndGazeProcessor(
     private var anchorY = 0f
     private var anchorStart = 0L
     private var clicked = false
+    private val owner = FloatArray(10)
+    private var strangers = 0
     private val feat = FloatArray(4)
     private val samples = mutableListOf<FloatArray>()
     private val mean = FloatArray(8)
     private val scale = FloatArray(8) { 1f }
     private var weightX = FloatArray(8)
     private var weightY = FloatArray(8)
-    private val points = listOf(
-        0.5f to 0.5f, 0.08f to 0.08f, 0.5f to 0.08f, 0.92f to 0.08f, 0.92f to 0.5f,
-        0.92f to 0.92f, 0.5f to 0.92f, 0.08f to 0.92f, 0.08f to 0.5f,
-        0.3f to 0.3f, 0.7f to 0.3f, 0.7f to 0.7f, 0.3f to 0.7f
-    )
+    private val points = (0..9).flatMap { row ->
+        (0..4).map { col -> (0.08f + 0.21f * (if (row % 2 == 0) col else 4 - col)) to (0.06f + 0.098f * row) }
+    }
 
     private fun terms(f: FloatArray) =
         floatArrayOf(1f, f[0], f[1], f[2], f[3], f[0] * f[0], f[1] * f[1], f[0] * f[1])
@@ -352,6 +360,27 @@ class GestureAndGazeProcessor(
     private fun expand(f: FloatArray): FloatArray {
         val t = terms(f)
         return FloatArray(8) { if (it == 0) 1f else (t[it] - mean[it]) / scale[it] }
+    }
+
+    private fun save() {
+        fun j(a: FloatArray) = a.joinToString(",")
+        prefs.edit().putString("wx", j(weightX)).putString("wy", j(weightY)).putString("mean", j(mean))
+            .putString("scale", j(scale)).putString("owner", j(owner))
+            .putString("eyes", j(floatArrayOf(sumL / frames, sumR / frames))).apply()
+    }
+
+    private fun load() {
+        fun r(k: String, size: Int) = prefs.getString(k, null)?.split(",")
+            ?.mapNotNull { it.toFloatOrNull() }?.toFloatArray()?.takeIf { it.size == size }
+        val wx = r("wx", 8) ?: return
+        val wy = r("wy", 8) ?: return
+        val m = r("mean", 8) ?: return
+        val sc = r("scale", 8) ?: return
+        val o = r("owner", 10) ?: return
+        val e = r("eyes", 2) ?: return
+        weightX = wx; weightY = wy
+        m.copyInto(mean); sc.copyInto(scale); o.copyInto(owner)
+        sumL = e[0]; sumR = e[1]; frames = 1; step = points.size
     }
 
     // Ridge regression from eye and head features to screen position
@@ -407,6 +436,8 @@ class GestureAndGazeProcessor(
     private val dwellDurationMs = 1100L
     private val dwellRadiusPx = 90f
 
+    init { load() }
+
     /**
      * Processes MediaPipe HandLandmarkerResult (up to 2 hands).
      */
@@ -414,7 +445,8 @@ class GestureAndGazeProcessor(
         val hands = result.landmarks()
         val now = System.currentTimeMillis()
 
-        if (hands.isEmpty()) {
+        if (hands.isEmpty() || JarvisStateHub.stranger || JarvisStateHub.paused || JarvisStateHub.calibrating) {
+            lastWristX = 0f
             prevTwoHandDistance = -1f
             wasPinching = false
             JarvisStateHub.updateTelemetry {
@@ -521,6 +553,7 @@ class GestureAndGazeProcessor(
     fun processFaceGaze(result: FaceLandmarkerResult) {
         val faces = result.faceLandmarks()
         if (faces.isEmpty() || faces[0].size < 474) {
+            JarvisStateHub.stranger = false
             JarvisStateHub.updateTelemetry { it.copy(isGazeDetected = false, dwellProgress = 0f) }
             return
         }
@@ -555,9 +588,18 @@ class GestureAndGazeProcessor(
         val raw = floatArrayOf(h, v, yaw, pitch)
         for (i in 0..3) feat[i] += (raw[i] - feat[i]) * 0.5f
         val view = JarvisStateHub.cursor as? AirCursorOverlayView
+        fun d(a: Int, b: Int): Float {
+            val x = (lm[a].x() - lm[b].x()) * 0.75f
+            val y = lm[a].y() - lm[b].y()
+            val z = (lm[a].z() - lm[b].z()) * 0.75f
+            return kotlin.math.sqrt(x * x + y * y + z * z)
+        }
+        val base = max(0.001f, d(33, 263))
+        val shape = floatArrayOf(d(10, 152) / base, d(168, 1) / base, d(98, 327) / base, d(1, 152) / base, d(234, 454) / base,
+            d(127, 356) / base, d(10, 168) / base, d(168, 152) / base, d(33, 133) / base, d(362, 263) / base)
 
         if (JarvisStateHub.recenter) {
-            step = 0; stepStart = 0L; frames = 0; sumL = 0f; sumR = 0f; samples.clear()
+            step = 0; stepStart = 0L; frames = 0; sumL = 0f; sumR = 0f; samples.clear(); owner.fill(0f)
             JarvisStateHub.recenter = false
         }
         if (step < points.size) {
@@ -566,14 +608,17 @@ class GestureAndGazeProcessor(
             if (stepStart == 0L) { stepStart = now; n = 0 }
             JarvisStateHub.calibrating = true
             JarvisStateHub.calibText = "Dot-ൽ നോക്കൂ  ${step + 1}/${points.size}"
-            view?.updateState(tx, ty, false, n / 15f)
-            if (now - stepStart > 900L && openL > 0.15f && openR > 0.15f) {
+            view?.updateState(tx, ty, false, n / 8f)
+            if (now - stepStart > 650L && openL > 0.15f && openR > 0.15f) {
                 samples.add(floatArrayOf(raw[0], raw[1], raw[2], raw[3], tx, ty))
                 sumL += openL; sumR += openR; frames++; n++
-                if (n == 15) {
+                for (i in 0..9) owner[i] += shape[i]
+                if (n == 8) {
                     step++; stepStart = 0L
                     if (step == points.size) {
                         train()
+                        for (i in 0..9) owner[i] /= frames.toFloat()
+                        save()
                         curX = screenWidth / 2f; curY = screenHeight / 2f
                         JarvisStateHub.calibrating = false
                         onActionText("Ready")
@@ -582,6 +627,12 @@ class GestureAndGazeProcessor(
             }
             return
         }
+
+        var difference = 0f
+        for (i in 0..9) difference += abs(shape[i] - owner[i]) / max(0.001f, owner[i]) / 10f
+        strangers = if (difference > 0.12f) strangers + 1 else 0
+        JarvisStateHub.stranger = strangers > 8
+        if (JarvisStateHub.stranger) { onActionText("Face not matched"); return }
 
         val closedL = openL < sumL / frames * 0.55f
         val closedR = openR < sumR / frames * 0.55f
@@ -599,10 +650,16 @@ class GestureAndGazeProcessor(
             val held = now - closeStart
             closeStart = 0L
             // Natural blinks are shorter than 0.35 s and are ignored
-            if (held in 350L..2000L) {
+            if (held in 2500L..6000L && both >= onlyL && both >= onlyR) {
+                JarvisStateHub.paused = !JarvisStateHub.paused
+                onActionText(if (JarvisStateHub.paused) "Paused" else "Resumed")
+            } else if (!JarvisStateHub.paused && held in 350L..2000L) {
                 val service = JarvisStateHub.accessibilityServiceInstance
                 if (both >= onlyL && both >= onlyR) {
-                    onPinchClick(curX, curY); onActionText("Click")
+                    val t = JarvisStateHub.telemetry.value
+                    if (t.isHandDetected && JarvisStateHub.controlMode != ControlMode.GAZE_ONLY) onPinchClick(t.cursorX, t.cursorY)
+                    else onPinchClick(curX, curY)
+                    onActionText("Click")
                 } else if (onlyL > onlyR) {
                     service?.executeGlobalAction("BACK"); onActionText("Left wink: Back")
                 } else {
@@ -612,6 +669,7 @@ class GestureAndGazeProcessor(
             return
         }
 
+        if (JarvisStateHub.paused) { anchorStart = now; return }
         if (JarvisStateHub.controlMode == ControlMode.HAND_ONLY ||
             (JarvisStateHub.controlMode == ControlMode.HYBRID && JarvisStateHub.telemetry.value.isHandDetected)) return
 
@@ -631,6 +689,10 @@ class GestureAndGazeProcessor(
         // Dwell: keep looking at one spot to click it
         if (kotlin.math.hypot(curX - anchorX, curY - anchorY) > screenWidth * 0.08f) {
             anchorX = curX; anchorY = curY; anchorStart = now; clicked = false
+        }
+        if (clicked && now - anchorStart > 2200L && menuIndex(curX, curY, screenWidth, screenHeight) in 3..4 ||
+            clicked && now - anchorStart > 2200L && JarvisStateHub.keyboard && keyAt(curX, curY, screenWidth, screenHeight) >= 0) {
+            clicked = false; anchorStart = now
         }
         val inEdge = curY < screenHeight * 0.07f || curY > screenHeight * 0.93f
         val progress = if (clicked || inEdge) 0f else ((now - anchorStart - 300L) / 1200f).coerceIn(0f, 1f)
@@ -652,6 +714,19 @@ class GestureAndGazeProcessor(
 // 4. FLOATING OVERLAY AIR CURSOR (WINDOW MANAGER)
 // -------------------------------------------------------------------------------------------------
 
+const val KEYS = "abcdefghijklmnopqrstuvwxyz .⌫✕"
+
+fun keyAt(x: Float, y: Float, w: Int, h: Int): Int {
+    if (x < 0f || x >= w * 0.8f || y < h * 0.45f || y >= h * 0.87f) return -1
+    return ((y - h * 0.45f) / (h * 0.07f)).toInt().coerceIn(0, 5) * 5 + (x / (w * 0.16f)).toInt().coerceIn(0, 4)
+}
+
+// Which side-menu button is at this point, or -1
+fun menuIndex(x: Float, y: Float, w: Int, h: Int): Int {
+    if (x < w * 0.83f || y < h * 0.2f || y >= h * 0.9f) return -1
+    return ((y / h - 0.2f) / 0.1f).toInt().coerceIn(0, 6)
+}
+
 class AirCursorOverlayView(context: Context) : View(context) {
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color(0xFF00E5FF).toArgb()
@@ -672,6 +747,15 @@ class AirCursorOverlayView(context: Context) : View(context) {
     private var cy = 500f
     private var isPinching = false
     private var dwellProgress = 0f
+
+    private var tapAt = 0L
+    private var tapX = 0f
+    private var tapY = 0f
+
+    fun ripple(x: Float, y: Float) {
+        tapX = x; tapY = y; tapAt = System.currentTimeMillis()
+        postInvalidate()
+    }
 
     fun updateState(x: Float, y: Float, pinching: Boolean, dwell: Float) {
         cx = x
@@ -701,6 +785,34 @@ class AirCursorOverlayView(context: Context) : View(context) {
                 resources.displayMetrics.heightPixels * 0.4f, dot)
             return
         }
+        val menu = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; textSize = 11 * d; isFakeBoldText = true }
+        val w = resources.displayMetrics.widthPixels.toFloat()
+        val h = resources.displayMetrics.heightPixels.toFloat()
+        val hover = menuIndex(cx, cy, w.toInt(), h.toInt())
+        listOf("BACK", "HOME", "SHOT", "UP", "DOWN", "MIC", "KEYS").forEachIndexed { i, label ->
+            val y = h * (0.25f + 0.1f * i)
+            val on = i == hover || (i == 5 && JarvisStateHub.micOn)
+            menu.color = if (on) 0xFF00B8D4.toInt() else 0x990B1224.toInt()
+            canvas.drawCircle(w * 0.91f, y, if (i == hover) 30 * d else 25 * d, menu)
+            menu.color = 0xFFFFFFFF.toInt()
+            canvas.drawText(label, w * 0.91f, y + 4 * d, menu)
+        }
+        val key = if (JarvisStateHub.keyboard) keyAt(cx, cy, w.toInt(), h.toInt()) else -1
+        if (JarvisStateHub.keyboard) KEYS.forEachIndexed { i, c ->
+            val left = (i % 5) * w * 0.16f
+            val top = h * (0.45f + 0.07f * (i / 5))
+            val grow = if (i == key) 4 * d else -3 * d
+            val box = RectF(left - grow, top - grow, left + w * 0.16f + grow, top + h * 0.07f + grow)
+            menu.color = if (i == key) 0xFF00838F.toInt() else 0xEE0B1224.toInt()
+            canvas.drawRoundRect(box, 14 * d, 14 * d, menu)
+            menu.color = 0xFFFFFFFF.toInt(); menu.textSize = 22 * d
+            canvas.drawText(if (c == ' ') "␣" else c.toString(), box.centerX(), box.centerY() + 8 * d, menu)
+            if (i == key) {
+                val r = minOf(box.width(), box.height()) * 0.48f
+                val ring = RectF(box.centerX() - r, box.centerY() - r, box.centerX() + r, box.centerY() + r)
+                canvas.drawArc(ring, -90f, 360f * dwellProgress, false, dwellPaint)
+            }
+        }
         val arrow = Path().apply {
             moveTo(cx, cy); lineTo(cx, cy + 24 * d); lineTo(cx + 6 * d, cy + 18.5f * d)
             lineTo(cx + 10 * d, cy + 27 * d); lineTo(cx + 14.5f * d, cy + 25 * d)
@@ -711,9 +823,22 @@ class AirCursorOverlayView(context: Context) : View(context) {
         ringPaint.color = 0xFF111111.toInt()
         ringPaint.strokeWidth = 1.5f * d
         ringPaint.strokeJoin = Paint.Join.ROUND
-        canvas.drawPath(arrow, cursorPaint)
-        canvas.drawPath(arrow, ringPaint)
-        if (dwellProgress > 0.05f) {
+        if (key < 0) {
+            canvas.drawPath(arrow, cursorPaint)
+            canvas.drawPath(arrow, ringPaint)
+        }
+        val age = (System.currentTimeMillis() - tapAt) / 450f
+        if (age < 1f) {
+            val wave = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            for (k in 0..2) {
+                val t = (age - k * 0.15f).coerceAtLeast(0f)
+                wave.strokeWidth = 3 * d * (1f - t)
+                wave.color = android.graphics.Color.argb((255 * (1f - age)).toInt(), 0, 229, 255)
+                canvas.drawCircle(tapX, tapY, 50 * d * t, wave)
+            }
+            postInvalidateOnAnimation()
+        }
+        if (key < 0 && dwellProgress > 0.05f) {
             val rect = RectF(cx - 42f, cy - 42f, cx + 42f, cy + 42f)
             canvas.drawArc(rect, -90f, 360f * dwellProgress, false, dwellPaint)
         }
@@ -810,6 +935,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     fun executeGlobalAction(action: String) {
         when (action) {
             "HOME" -> performGlobalAction(GLOBAL_ACTION_HOME)
+            "SCREENSHOT" -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
             "BACK" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "RECENTS" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             "NOTIFICATIONS" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
@@ -850,6 +976,7 @@ class JarvisVisionService : LifecycleService() {
         setupProcessor()
         initMediaPipe()
         startCameraX()
+        tts = TextToSpeech(this) {}
         startVoiceControl()
 
         JarvisStateHub.isServiceRunning.value = true
@@ -908,7 +1035,25 @@ class JarvisVisionService : LifecycleService() {
                 )
             },
             onPinchClick = { x, y ->
-                JarvisStateHub.accessibilityServiceInstance?.performTap(x, y)
+                cursorOverlayView?.ripple(x, y)
+                val service = JarvisStateHub.accessibilityServiceInstance
+                val key = if (JarvisStateHub.keyboard) keyAt(x, y, screenWidth, screenHeight) else -1
+                if (key >= 0) typeKey(KEYS[key])
+                else when (menuIndex(x, y, screenWidth, screenHeight)) {
+                    6 -> JarvisStateHub.keyboard = !JarvisStateHub.keyboard
+                    0 -> service?.executeGlobalAction("BACK")
+                    1 -> service?.executeGlobalAction("HOME")
+                    2 -> service?.executeGlobalAction("SCREENSHOT")
+                    3 -> service?.performSwipe("DOWN", screenWidth, screenHeight)
+                    4 -> service?.performSwipe("UP", screenWidth, screenHeight)
+                    5 -> Handler(Looper.getMainLooper()).post {
+                        JarvisStateHub.micOn = !JarvisStateHub.micOn
+                        speechRecognizer?.cancel()
+                        later(500L)
+                    }
+                    else -> service?.performTap(x, y)
+                }
+                Unit
             },
             onSwipe = { dir ->
                 JarvisStateHub.accessibilityServiceInstance?.performSwipe(dir, screenWidth, screenHeight)
@@ -918,7 +1063,8 @@ class JarvisVisionService : LifecycleService() {
             },
             onActionText = { text ->
                 JarvisStateHub.updateTelemetry { it.copy(activeAction = text) }
-            }
+            },
+            prefs = getSharedPreferences("jarvis_calibration", Context.MODE_PRIVATE)
         )
     }
 
@@ -1078,7 +1224,13 @@ class JarvisVisionService : LifecycleService() {
                 }
                 if (!closed && face.size > iris + 4) {
                     paint.color = 0xFF76FF03.toInt()
-                    for (i in iris..iris + 4) c.drawCircle(x(face[i].x()), y(face[i].y()), 1.8f, paint)
+                    val px = x(face[iris].x()); val py = y(face[iris].y())
+                    val radius = kotlin.math.hypot(x(face[iris + 1].x()) - px, y(face[iris + 1].y()) - py)
+                    c.drawCircle(px, py, 1.8f, paint)
+                    for (k in 0 until 16) {
+                        val a = k * (Math.PI / 8)
+                        c.drawCircle(px + radius * kotlin.math.cos(a).toFloat(), py + radius * kotlin.math.sin(a).toFloat(), 1.3f, paint)
+                    }
                 }
             }
             eye(intArrayOf(33, 160, 159, 158, 133, 153, 145, 144), 468, JarvisStateHub.rightClosed)
@@ -1102,23 +1254,79 @@ class JarvisVisionService : LifecycleService() {
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
                 override fun onError(error: Int) {
-                    if (error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
-                        Handler(Looper.getMainLooper()).postDelayed({ restartListening() }, 1000L)
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) return
+                    if (error != SpeechRecognizer.ERROR_CLIENT) JarvisStateHub.micOn = false
+                    later(1500L)
                 }
                 override fun onPartialResults(partialResults: Bundle?) {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
                 override fun onResults(results: Bundle?) {
+                    val active = JarvisStateHub.micOn
+                    JarvisStateHub.micOn = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val command = matches?.firstOrNull()?.lowercase(Locale.ROOT) ?: ""
-                    handleVoiceCommand(command)
-                    restartListening()
+                    if (active) handleVoiceCommand(command)
+                    else if (listOf("hello jarvis", "open jarvis", "ഹലോ ജാർവിസ്").any { it in command }) {
+                        packageManager.getLaunchIntentForPackage(packageName)?.let {
+                            startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                        speak("Yes, I am listening")
+                        JarvisStateHub.micOn = true
+                        later(2000L)
+                        return
+                    }
+                    later(800L)
                 }
             })
             restartListening()
         }
     }
 
+    private val voiceHandler = Handler(Looper.getMainLooper())
+    private val retry = Runnable { restartListening() }
+    private var tts: TextToSpeech? = null
+
+    private fun later(ms: Long) {
+        voiceHandler.removeCallbacks(retry)
+        voiceHandler.postDelayed(retry, ms)
+    }
+
+    private fun speak(text: String) {
+        if (text.isBlank()) return
+        tts?.language = if (text.any { it in '\u0D00'..'\u0D7F' }) Locale("ml", "IN") else Locale.US
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "jarvis")
+        JarvisStateHub.speaking.value = true
+        voiceHandler.postDelayed({ JarvisStateHub.speaking.value = false }, 800L + text.length * 70L)
+    }
+
+    private fun typeKey(c: Char) {
+        if (c == '✕') { JarvisStateHub.keyboard = false; return }
+        val field = JarvisStateHub.accessibilityServiceInstance?.rootInActiveWindow
+            ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return note("Tap a text box first")
+        val hint = Build.VERSION.SDK_INT >= 26 && field.isShowingHintText
+        val old = if (hint) "" else field.text?.toString().orEmpty()
+        val new = if (c == '⌫') old.dropLast(1) else old + c
+        field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,
+            Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, new) })
+    }
+
+    private fun translate(c: String): String = when {
+        "സ്ക്രീൻഷോട്ട്" in c -> "screenshot"
+        "ഹോം" in c || c == "home po" -> "go home"
+        "ബാക്ക്" in c || "പിന്നോട്ട്" in c -> "go back"
+        "താഴേക്ക്" in c || c == "thazhekk" -> "scroll down"
+        "മുകളിലേക്ക്" in c || c == "mukalilekk" -> "scroll up"
+        else -> c
+    }
+
     private fun restartListening() {
+        voiceHandler.removeCallbacks(retry)
+        if (!JarvisStateHub.micOn) {
+            val wake = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE).getBoolean("wake", false)
+            val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            // never listen for the wake word while a reel or song is playing
+            if (!wake || audio.isMusicActive) { later(3000L); return }
+        }
         try {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -1136,7 +1344,12 @@ class JarvisVisionService : LifecycleService() {
 
         // Keep instant offline commands responsive. Use Gemini for natural-language
         // requests only when an API key has been saved in the dashboard.
-        val normalized = cmd.lowercase(Locale.ROOT).trim()
+        val normalized = translate(cmd.lowercase(Locale.ROOT).trim())
+        if (normalized == "keyboard" || normalized == "കീബോർഡ്") { JarvisStateHub.keyboard = !JarvisStateHub.keyboard; return }
+        if (normalized.contains("screenshot")) {
+            JarvisStateHub.accessibilityServiceInstance?.executeGlobalAction("SCREENSHOT")
+            return
+        }
         if (normalized.contains("open google") || normalized.contains("jarvis vr")) {
             Handler(Looper.getMainLooper()).post { openJarvisVr(applicationContext) }
             return
@@ -1145,6 +1358,10 @@ class JarvisVisionService : LifecycleService() {
             packageManager.getLaunchIntentForPackage(packageName)?.let {
                 startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
+            return
+        }
+        if (normalized.startsWith("open ")) {
+            runPhoneAction("OPEN_APP", normalized.removePrefix("open ").trim())
             return
         }
         val directAction = when {
@@ -1196,7 +1413,8 @@ class JarvisVisionService : LifecycleService() {
                 "Reply JSON only: {\"action\":\"X\",\"value\":\"\"}. X is one of HOME, BACK, RECENTS, NOTIFICATIONS, " +
                 "QUICK_SETTINGS, SCROLL_UP, SCROLL_DOWN, CLICK, OPEN_SETTINGS, OPEN_CAMERA, " +
                 "OPEN_APP (value = app name in English), TAP_TEXT (value = visible button text), " +
-                "TYPE (value = text to type), NONE. Request: $spokenText"
+                "TYPE (value = text to type), SAY (for questions or chat; value = a short friendly spoken reply " +
+                "in the language of the request, as Jarvis), NONE. Request: $spokenText"
             val body = JSONObject().put("contents", JSONArray().put(
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             )).put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
@@ -1217,6 +1435,7 @@ class JarvisVisionService : LifecycleService() {
     }
 
     private fun runPhoneAction(action: String, value: String = "") {
+        if (action == "SAY") { note(value); speak(value); return }
         val service = JarvisStateHub.accessibilityServiceInstance
         if (service == null) {
             JarvisStateHub.updateTelemetry { it.copy(activeAction = "Enable JARVIS Accessibility Service first") }
@@ -1264,7 +1483,12 @@ class JarvisVisionService : LifecycleService() {
         cameraExecutor.shutdown()
         handLandmarker?.close()
         faceLandmarker?.close()
+        voiceHandler.removeCallbacksAndMessages(null)
         speechRecognizer?.destroy()
+        tts?.shutdown()
+        JarvisStateHub.paused = false
+        JarvisStateHub.keyboard = false
+        JarvisStateHub.speaking.value = false
         cursorOverlayView?.let { windowManager.removeView(it) }
         JarvisStateHub.isServiceRunning.value = false
     }
@@ -1349,14 +1573,13 @@ fun JarvisDashboardScreen(
         title = { Text("How to use") },
         text = {
             Text(
-                "1. Start അമർത്തുക. Cursor 5 സ്ഥലത്ത് പോകും, ഓരോന്നിലും നോക്കുക.\n\n" +
-                "2. Phone അനക്കാതെ വെക്കുക.\n\n" +
-                "3. Click: രണ്ട് കണ്ണും അര സെക്കൻഡ് അടച്ച് തുറക്കുക.\n\n" +
-                "4. Back: ഇടത് കണ്ണ് അടയ്ക്കുക.\n\n" +
-                "5. Swipe: വലത് കണ്ണ് അടയ്ക്കുക.\n\n" +
-                "6. Scroll: screen-ന്റെ മുകളിലോ താഴെയോ നോക്കി നിൽക്കുക.\n\n" +
-                "7. Voice: \"scroll down\", \"open YouTube\", \"open Jarvis\", \"open Google\".\n\n" +
-                "Cursor തെറ്റിയാൽ Calibrate eyes അമർത്തുക.",
+                "START: 50 dot-ലും നോക്കുക (ഒരു മിനിറ്റ്).\n\n" +
+                "CLICK: ഒരിടത്ത് 1.5 സെക്കൻഡ് നോക്കുക, അല്ലെങ്കിൽ രണ്ട് കണ്ണും അടച്ച് തുറക്കുക.\n\n" +
+                "വലതുവശത്തെ വട്ടങ്ങളിൽ നോക്കി നിൽക്കുക:\n" +
+                "BACK = പിന്നോട്ട്\nHOME = ഹോം\nSHOT = screenshot\n" +
+                "UP / DOWN = scroll (നോക്കി നിന്നാൽ തുടരും)\n" +
+                "MIC = ഒരു command പറയാൻ\n\n" +
+                "Voice: MIC അമർത്തി \"open YouTube\", \"screenshot\", \"go home\".",
                 modifier = Modifier.verticalScroll(rememberScrollState())
             )
         }
@@ -1459,15 +1682,23 @@ fun JarvisDashboardScreen(
         return
     }
 
+    val pulse by spin.animateFloat(0.75f, 1f,
+        infiniteRepeatable(tween(1400), androidx.compose.animation.core.RepeatMode.Reverse))
+
     MaterialTheme(colorScheme = darkColorScheme(primary = cyan)) {
         Column(
             Modifier.fillMaxSize()
                 .background(Brush.verticalGradient(listOf(Color(0xFF0A1330), Color(0xFF03050D))))
+                .drawBehind {
+                    val y = size.height * (angle / 360f)
+                    drawRect(Brush.verticalGradient(listOf(Color.Transparent, cyan.copy(alpha = 0.14f), Color.Transparent),
+                        startY = y - 160f, endY = y + 160f))
+                }
                 .systemBarsPadding().verticalScroll(rememberScrollState()).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("J A R V I S", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Thin)
+            Text("J A R V I S  v3", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Thin)
 
             // Reactor core: tap to start or stop
             val core = if (isRunning) cyan else Color(0xFF52607A)
@@ -1475,7 +1706,13 @@ fun JarvisDashboardScreen(
                 contentAlignment = Alignment.Center) {
                 androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
                     val r = size.minDimension / 2
-                    drawCircle(Brush.radialGradient(listOf(core.copy(alpha = 0.55f), Color.Transparent)), r)
+                    drawCircle(Brush.radialGradient(listOf(core.copy(alpha = 0.55f), Color.Transparent)), r * pulse)
+                    for (k in 0 until 12) {
+                        val t = Math.toRadians((angle * 2 + k * 30).toDouble())
+                        val orbit = r * (0.99f - 0.05f * (k % 3))
+                        drawCircle(cyan.copy(alpha = 0.25f + k / 18f), 3f + k % 3,
+                            Offset(center.x + orbit * kotlin.math.cos(t).toFloat(), center.y + orbit * kotlin.math.sin(t).toFloat()))
+                    }
                     fun ring(scale: Float, start: Float, sweep: Float, color: Color, width: Float) {
                         val d = r * scale
                         for (k in 0..2) drawArc(color, start + k * 120f, sweep, false,
@@ -1487,6 +1724,16 @@ fun JarvisDashboardScreen(
                     ring(0.80f, -a * 2, 45f, violet, 10f)
                     ring(0.66f, a * 3, 100f, core.copy(alpha = 0.6f), 3f)
                     drawCircle(core, r * 0.52f, style = Stroke(4f))
+                }
+                val talking by JarvisStateHub.speaking.collectAsState()
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    val blink = if (angle % 180f < 6f) 2f else 16f
+                    for (side in listOf(-1f, 1f)) drawOval(cyan,
+                        Offset(center.x + side * size.width * 0.13f - 14f, center.y - size.height * 0.19f),
+                        androidx.compose.ui.geometry.Size(28f, blink))
+                    val open = if (talking) 6f + 26f * abs(kotlin.math.sin(Math.toRadians(angle * 36.0))).toFloat() else 4f
+                    drawOval(cyan, Offset(center.x - 40f, center.y + size.height * 0.17f - open / 2),
+                        androidx.compose.ui.geometry.Size(80f, open))
                 }
                 Text(if (isRunning) "STOP" else "START", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
             }
@@ -1510,6 +1757,11 @@ fun JarvisDashboardScreen(
                 Text("SETUP", color = muted, fontSize = 12.sp)
                 Action("Allow floating cursor", onClick = onRequestOverlay)
                 Action("Turn on accessibility", onClick = onOpenAccessibility)
+            }
+            var wake by remember { mutableStateOf(context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE).getBoolean("wake", false)) }
+            Action(if (wake) "👂 Hello Jarvis: ON" else "👂 Hello Jarvis: OFF") {
+                wake = !wake
+                context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE).edit().putBoolean("wake", wake).apply()
             }
             Panel {
                 Text("GEMINI VOICE", color = muted, fontSize = 12.sp)
