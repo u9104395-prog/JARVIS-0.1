@@ -224,6 +224,8 @@ object JarvisStateHub {
     var cameraMode = CameraMode.FRONT_UNIFIED
     var controlMode = ControlMode.HYBRID
     @Volatile var recenter = false
+    @Volatile var calibrating = false
+    @Volatile var calibText = ""
     @Volatile var preview = false
     @Volatile var leftClosed = false
     @Volatile var rightClosed = false
@@ -328,6 +330,56 @@ class GestureAndGazeProcessor(
     private val calX = FloatArray(5)
     private val calY = FloatArray(5)
     private var frames = 0
+    private var anchorX = 0f
+    private var anchorY = 0f
+    private var anchorStart = 0L
+    private var clicked = false
+    private val feat = FloatArray(4)
+    private val samples = mutableListOf<FloatArray>()
+    private val mean = FloatArray(8)
+    private val scale = FloatArray(8) { 1f }
+    private var weightX = FloatArray(8)
+    private var weightY = FloatArray(8)
+    private val points = listOf(
+        0.5f to 0.5f, 0.08f to 0.08f, 0.5f to 0.08f, 0.92f to 0.08f, 0.92f to 0.5f,
+        0.92f to 0.92f, 0.5f to 0.92f, 0.08f to 0.92f, 0.08f to 0.5f,
+        0.3f to 0.3f, 0.7f to 0.3f, 0.7f to 0.7f, 0.3f to 0.7f
+    )
+
+    private fun terms(f: FloatArray) =
+        floatArrayOf(1f, f[0], f[1], f[2], f[3], f[0] * f[0], f[1] * f[1], f[0] * f[1])
+
+    private fun expand(f: FloatArray): FloatArray {
+        val t = terms(f)
+        return FloatArray(8) { if (it == 0) 1f else (t[it] - mean[it]) / scale[it] }
+    }
+
+    // Ridge regression from eye and head features to screen position
+    private fun train() {
+        val all = samples.map { terms(it) }
+        for (i in 1..7) {
+            mean[i] = all.map { it[i] }.average().toFloat()
+            scale[i] = max(0.0001f, kotlin.math.sqrt(all.map { (it[i] - mean[i]) * (it[i] - mean[i]) }.average()).toFloat())
+        }
+        fun solve(target: Int): FloatArray {
+            val m = Array(8) { DoubleArray(9) }
+            for (sample in samples) {
+                val r = expand(sample)
+                for (i in 0..7) {
+                    for (j in 0..7) m[i][j] += (r[i] * r[j]).toDouble()
+                    m[i][8] += (r[i] * sample[target]).toDouble()
+                }
+            }
+            for (i in 1..7) m[i][i] += if (i < 5) 1.0 else 8.0
+            for (col in 0..7) for (other in 0..7) if (other != col) {
+                val factor = m[other][col] / m[col][col]
+                for (j in col..8) m[other][j] -= factor * m[col][j]
+            }
+            return FloatArray(8) { (m[it][8] / m[it][it]).toFloat() }
+        }
+        weightX = solve(4)
+        weightY = solve(5)
+    }
     private var sumH = 0f
     private var sumV = 0f
 
@@ -498,31 +550,33 @@ class GestureAndGazeProcessor(
                 (rightIris.y() - (rightEyeOuter.y() + rightEyeInner.y()) / 2f) / (wL * 0.75f)) / 2f
         val pitch = (lm[1].y() - lm[10].y()) / max(0.001f, lm[152].y() - lm[10].y())
 
-        // Head movement is added so that small eye movements count for more
         val yaw = (lm[1].x() - (lm[33].x() + lm[263].x()) / 2f) / max(0.001f, abs(lm[263].x() - lm[33].x()))
-        val gx = h + yaw * 0.6f
-        val gy = v + pitch
         val now = System.currentTimeMillis()
+        val raw = floatArrayOf(h, v, yaw, pitch)
+        for (i in 0..3) feat[i] += (raw[i] - feat[i]) * 0.5f
+        val view = JarvisStateHub.cursor as? AirCursorOverlayView
 
-        if (JarvisStateHub.recenter) { step = 0; stepStart = 0L; frames = 0; sumL = 0f; sumR = 0f; JarvisStateHub.recenter = false }
-        if (step < 5) {
-            // centre, left, right, top, bottom: the cursor shows where to look
-            val tx = screenWidth * floatArrayOf(0.5f, 0.08f, 0.92f, 0.5f, 0.5f)[step]
-            val ty = screenHeight * floatArrayOf(0.5f, 0.5f, 0.5f, 0.08f, 0.92f)[step]
-            if (stepStart == 0L) { stepStart = now; n = 0; calX[step] = 0f; calY[step] = 0f }
-            curX = tx; curY = ty
-            onCursorMove(tx, ty, false)
-            onActionText("Calibrating ${step + 1}/5: look at the cursor")
-            if (now - stepStart > 1100L && openL > 0.15f && openR > 0.15f) {
-                calX[step] += gx; calY[step] += gy; n++
-                sumL += openL; sumR += openR; frames++
-                if (n == 12) {
-                    calX[step] /= 12f; calY[step] /= 12f
+        if (JarvisStateHub.recenter) {
+            step = 0; stepStart = 0L; frames = 0; sumL = 0f; sumR = 0f; samples.clear()
+            JarvisStateHub.recenter = false
+        }
+        if (step < points.size) {
+            val tx = screenWidth * points[step].first
+            val ty = screenHeight * points[step].second
+            if (stepStart == 0L) { stepStart = now; n = 0 }
+            JarvisStateHub.calibrating = true
+            JarvisStateHub.calibText = "Dot-ൽ നോക്കൂ  ${step + 1}/${points.size}"
+            view?.updateState(tx, ty, false, n / 15f)
+            if (now - stepStart > 900L && openL > 0.15f && openR > 0.15f) {
+                samples.add(floatArrayOf(raw[0], raw[1], raw[2], raw[3], tx, ty))
+                sumL += openL; sumR += openR; frames++; n++
+                if (n == 15) {
                     step++; stepStart = 0L
-                    if (step == 5) {
-                        val ok = (calX[1] - calX[0]) * (calX[2] - calX[0]) < 0 && (calY[3] - calY[0]) * (calY[4] - calY[0]) < 0
-                        if (!ok) { step = 0; frames = 0; sumL = 0f; sumR = 0f }
-                        onActionText(if (ok) "Ready" else "Try again: turn head a little toward the cursor")
+                    if (step == points.size) {
+                        train()
+                        curX = screenWidth / 2f; curY = screenHeight / 2f
+                        JarvisStateHub.calibrating = false
+                        onActionText("Ready")
                     }
                 }
             }
@@ -536,6 +590,7 @@ class GestureAndGazeProcessor(
         JarvisStateHub.updateTelemetry { it.copy(isGazeDetected = true) }
 
         if (closedL || closedR) {
+            anchorStart = now
             if (closeStart == 0L) { closeStart = now; both = 0; onlyL = 0; onlyR = 0 }
             if (closedL && closedR) both++ else if (closedL) onlyL++ else onlyR++
             return // cursor stays still while an eye is closed
@@ -560,23 +615,30 @@ class GestureAndGazeProcessor(
         if (JarvisStateHub.controlMode == ControlMode.HAND_ONLY ||
             (JarvisStateHub.controlMode == ControlMode.HYBRID && JarvisStateHub.telemetry.value.isHandDetected)) return
 
-        fun axis(value: Float, c: Float, low: Float, high: Float, size: Int): Float {
-            val d = value - c
-            val toHigh = d * (high - c) > 0
-            val span = max(0.008f, abs(if (toHigh) high - c else low - c))
-            return (size * (0.5f + (if (toHigh) 0.46f else -0.46f) * abs(d) / span)).coerceIn(0f, size.toFloat())
-        }
-        val targetX = axis(gx, calX[0], calX[1], calX[2], screenWidth)
-        val targetY = axis(gy, calY[0], calY[3], calY[4], screenHeight)
-        // Steady for small jitter, quick for big jumps
+        val row = expand(feat)
+        var targetX = 0f
+        var targetY = 0f
+        for (i in row.indices) { targetX += row[i] * weightX[i]; targetY += row[i] * weightY[i] }
+        targetX = targetX.coerceIn(0f, screenWidth.toFloat())
+        targetY = targetY.coerceIn(0f, screenHeight.toFloat())
+        // Very steady while you fix on a spot, quick for big jumps
         val dist = kotlin.math.hypot(targetX - curX, targetY - curY)
-        val k = (0.08f + dist / (screenWidth * 0.7f)).coerceAtMost(0.7f)
+        val k = if (dist < screenWidth * 0.05f) 0.04f else (dist / (screenWidth * 0.8f)).coerceIn(0.1f, 0.6f)
         curX += (targetX - curX) * k
         curY += (targetY - curY) * k
         onCursorMove(curX, curY, false)
 
+        // Dwell: keep looking at one spot to click it
+        if (kotlin.math.hypot(curX - anchorX, curY - anchorY) > screenWidth * 0.08f) {
+            anchorX = curX; anchorY = curY; anchorStart = now; clicked = false
+        }
+        val inEdge = curY < screenHeight * 0.07f || curY > screenHeight * 0.93f
+        val progress = if (clicked || inEdge) 0f else ((now - anchorStart - 300L) / 1200f).coerceIn(0f, 1f)
+        view?.updateState(curX, curY, false, progress)
+        if (progress >= 1f) { clicked = true; onPinchClick(anchorX, anchorY); onActionText("Click") }
+
         // Hold the cursor at the top or bottom edge to scroll
-        val edge = if (curY < screenHeight * 0.13f) "DOWN" else if (curY > screenHeight * 0.87f) "UP" else ""
+        val edge = if (curY < screenHeight * 0.07f) "DOWN" else if (curY > screenHeight * 0.93f) "UP" else ""
         if (edge.isEmpty()) edgeStart = now
         else if (now - edgeStart > 700L) {
             JarvisStateHub.accessibilityServiceInstance?.performSwipe(edge, screenWidth, screenHeight)
@@ -622,6 +684,23 @@ class AirCursorOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val d = resources.displayMetrics.density
+        // draw in real screen coordinates, so dots and taps line up
+        val offset = IntArray(2)
+        getLocationOnScreen(offset)
+        canvas.translate(-offset[0].toFloat(), -offset[1].toFloat())
+        if (JarvisStateHub.calibrating) {
+            canvas.drawColor(0xEE000000.toInt())
+            val dot = Paint(Paint.ANTI_ALIAS_FLAG)
+            dot.color = 0xFF00E5FF.toInt()
+            canvas.drawCircle(cx, cy, 14 * d * (1.6f - dwellProgress), dot)
+            dot.color = 0xFFFFFFFF.toInt()
+            canvas.drawCircle(cx, cy, 3 * d, dot)
+            dot.textAlign = Paint.Align.CENTER
+            dot.textSize = 16 * d
+            canvas.drawText(JarvisStateHub.calibText, resources.displayMetrics.widthPixels / 2f,
+                resources.displayMetrics.heightPixels * 0.4f, dot)
+            return
+        }
         val arrow = Path().apply {
             moveTo(cx, cy); lineTo(cx, cy + 24 * d); lineTo(cx + 6 * d, cy + 18.5f * d)
             lineTo(cx + 10 * d, cy + 27 * d); lineTo(cx + 14.5f * d, cy + 25 * d)
@@ -810,6 +889,7 @@ class JarvisVisionService : LifecycleService() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
+        params.alpha = 0.8f
         cursorOverlayView = AirCursorOverlayView(this)
         windowManager.addView(cursorOverlayView, params)
         JarvisStateHub.cursor = cursorOverlayView
@@ -1304,6 +1384,7 @@ fun JarvisDashboardScreen(
             Text(label, color = cyan, fontWeight = FontWeight.Medium)
         }
 
+    var vr by remember { mutableStateOf(false) }
     var camera by remember { mutableStateOf(false) }
     if (camera) {
         val frame by JarvisStateHub.frame.collectAsState()
@@ -1326,6 +1407,57 @@ fun JarvisDashboardScreen(
 
     val spin = rememberInfiniteTransition()
     val angle by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(6000, easing = LinearEasing)))
+
+    if (vr) {
+        val frame by JarvisStateHub.frame.collectAsState()
+        DisposableEffect(Unit) {
+            JarvisStateHub.preview = true
+            onDispose { JarvisStateHub.preview = false }
+        }
+        androidx.activity.compose.BackHandler { vr = false }
+        MaterialTheme(colorScheme = darkColorScheme(primary = cyan)) {
+            Box(Modifier.fillMaxSize().background(Color.Black)) {
+                val picture = frame
+                if (isRunning && picture != null)
+                    Image(picture.asImageBitmap(), "Live view", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    drawRect(Color(0x55001933))
+                    val r = size.width * 0.42f
+                    fun ring(d: Float, start: Float, sweep: Float, width: Float) {
+                        for (k in 0..2) drawArc(cyan.copy(alpha = 0.6f), start + k * 120f, sweep, false,
+                            topLeft = Offset(center.x - d, center.y - d),
+                            size = androidx.compose.ui.geometry.Size(d * 2, d * 2), style = Stroke(width))
+                    }
+                    ring(r, angle, 70f, 4f)
+                    ring(r * 0.88f, -angle * 2, 30f, 10f)
+                    // corner brackets
+                    val m = 30f; val l = 90f
+                    for (x in listOf(m, size.width - m)) for (y in listOf(m, size.height - m)) {
+                        drawLine(cyan, Offset(x, y), Offset(if (x == m) x + l else x - l, y), 5f)
+                        drawLine(cyan, Offset(x, y), Offset(x, if (y == m) y + l else y - l), 5f)
+                    }
+                }
+                Column(Modifier.align(Alignment.TopCenter).systemBarsPadding().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(java.text.SimpleDateFormat("hh:mm", Locale.getDefault()).format(java.util.Date()),
+                        color = cyan, fontSize = 44.sp, fontWeight = FontWeight.Thin)
+                    Text(if (isRunning) telemetry.activeAction else "Press START first", color = Color.White)
+                }
+                Row(Modifier.align(Alignment.BottomCenter).systemBarsPadding().padding(20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Action("GOOGLE", Modifier.weight(1f)) {
+                        if (android.provider.Settings.canDrawOverlays(context)) openJarvisVr(context.applicationContext)
+                        else onRequestOverlay()
+                    }
+                    Action("YOUTUBE", Modifier.weight(1f)) {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com")))
+                    }
+                    Action("EXIT", Modifier.weight(1f)) { vr = false }
+                }
+            }
+        }
+        return
+    }
 
     MaterialTheme(colorScheme = darkColorScheme(primary = cyan)) {
         Column(
@@ -1368,10 +1500,7 @@ fun JarvisDashboardScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Action("📷 Camera", Modifier.weight(1f)) { camera = true }
-                Action("🌐 Jarvis VR", Modifier.weight(1f)) {
-                    if (android.provider.Settings.canDrawOverlays(context)) openJarvisVr(context.applicationContext)
-                    else onRequestOverlay()
-                }
+                Action("🥽 Jarvis VR", Modifier.weight(1f)) { vr = true }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Action("🎯 Calibrate", Modifier.weight(1f)) { JarvisStateHub.recenter = true }
