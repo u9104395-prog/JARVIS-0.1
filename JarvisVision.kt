@@ -37,6 +37,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.Image
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -517,7 +529,7 @@ class GestureAndGazeProcessor(
             return
         }
 
-        val closedL = openL        val closedL = openL < sumL / frames * 0.55f
+        val closedL = openL < sumL / frames * 0.55f
         val closedR = openR < sumR / frames * 0.55f
         JarvisStateHub.leftClosed = closedL
         JarvisStateHub.rightClosed = closedR
@@ -1272,15 +1284,25 @@ fun JarvisDashboardScreen(
     val cyan = Color(0xFF5EE7FF)
     val muted = Color(0xFF8FA3BF)
 
+    val violet = Color(0xFF8B5CF6)
+    val glow = Brush.linearGradient(listOf(cyan, violet))
+
     @Composable
     fun Panel(content: @Composable ColumnScope.() -> Unit) = Column(
-        Modifier.fillMaxWidth().background(Color(0xFF101A30), RoundedCornerShape(20.dp)).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp), content = content
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+            .background(Brush.verticalGradient(listOf(Color(0xFF14213D), Color(0xFF0B1224))))
+            .border(1.dp, Brush.linearGradient(listOf(cyan.copy(alpha = 0.5f), violet.copy(alpha = 0.15f))), RoundedCornerShape(24.dp))
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp), content = content
     )
 
     @Composable
-    fun Action(label: String, onClick: () -> Unit) =
-        OutlinedButton(onClick, Modifier.fillMaxWidth()) { Text(label, color = cyan) }
+    fun Action(label: String, modifier: Modifier = Modifier.fillMaxWidth(), onClick: () -> Unit) =
+        Box(modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x1A5EE7FF))
+            .border(1.dp, cyan.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick).padding(14.dp), contentAlignment = Alignment.Center) {
+            Text(label, color = cyan, fontWeight = FontWeight.Medium)
+        }
 
     var camera by remember { mutableStateOf(false) }
     if (camera) {
@@ -1302,47 +1324,73 @@ fun JarvisDashboardScreen(
         return
     }
 
+    val spin = rememberInfiniteTransition()
+    val angle by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(6000, easing = LinearEasing)))
+
     MaterialTheme(colorScheme = darkColorScheme(primary = cyan)) {
-        Column(Modifier.fillMaxSize().background(Color(0xFF060B18)).systemBarsPadding().padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Jarvis", color = Color.White, fontSize = 36.sp, fontWeight = FontWeight.Light)
-                Action("Camera window") { camera = true }
-                Action("Jarvis VR (floating Google)") {
+        Column(
+            Modifier.fillMaxSize()
+                .background(Brush.verticalGradient(listOf(Color(0xFF0A1330), Color(0xFF03050D))))
+                .systemBarsPadding().verticalScroll(rememberScrollState()).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("J A R V I S", color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Thin)
+
+            // Reactor core: tap to start or stop
+            val core = if (isRunning) cyan else Color(0xFF52607A)
+            Box(Modifier.size(230.dp).clip(CircleShape).clickable { onToggleService(!isRunning) },
+                contentAlignment = Alignment.Center) {
+                androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                    val r = size.minDimension / 2
+                    drawCircle(Brush.radialGradient(listOf(core.copy(alpha = 0.55f), Color.Transparent)), r)
+                    fun ring(scale: Float, start: Float, sweep: Float, color: Color, width: Float) {
+                        val d = r * scale
+                        for (k in 0..2) drawArc(color, start + k * 120f, sweep, false,
+                            topLeft = Offset(center.x - d, center.y - d),
+                            size = androidx.compose.ui.geometry.Size(d * 2, d * 2), style = Stroke(width))
+                    }
+                    val a = if (isRunning) angle else 0f
+                    ring(0.93f, a, 80f, core, 6f)
+                    ring(0.80f, -a * 2, 45f, violet, 10f)
+                    ring(0.66f, a * 3, 100f, core.copy(alpha = 0.6f), 3f)
+                    drawCircle(core, r * 0.52f, style = Stroke(4f))
+                }
+                Text(if (isRunning) "STOP" else "START", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            }
+
+            Text(if (isRunning) telemetry.activeAction else "Tap the core", color = cyan, fontSize = 18.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Action("✋ ${telemetry.handCount}", Modifier.weight(1f)) {}
+                Action(if (telemetry.isGazeDetected) "👁 ON" else "👁 OFF", Modifier.weight(1f)) {}
+            }
+            Text("🎙 ${telemetry.lastVoiceCommand}", color = muted)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Action("📷 Camera", Modifier.weight(1f)) { camera = true }
+                Action("🌐 Jarvis VR", Modifier.weight(1f)) {
                     if (android.provider.Settings.canDrawOverlays(context)) openJarvisVr(context.applicationContext)
                     else onRequestOverlay()
                 }
-                Panel {
-                    Text(if (isRunning) telemetry.activeAction else "Off", color = cyan, fontSize = 22.sp)
-                    Text("You said: ${telemetry.lastVoiceCommand}", color = Color.White)
-                    Text("Hands ${telemetry.handCount}, eyes ${if (telemetry.isGazeDetected) "on" else "off"}", color = muted)
-                }
-                Panel {
-                    Text("Setup", color = Color.White, fontSize = 18.sp)
-                    Action("Allow floating cursor", onRequestOverlay)
-                    Action("Turn on accessibility", onOpenAccessibility)
-                }
-                Panel {
-                    Text("Eyes", color = Color.White, fontSize = 18.sp)
-                    Action("Calibrate eyes") { JarvisStateHub.recenter = true }
-                    Action("How to use") { manual = true }
-                }
-                Panel {
-                    Text("Gemini voice", color = Color.White, fontSize = 18.sp)
-                    Text("Try \"open YouTube\", \"tap search\", \"type hello\"", color = muted, fontSize = 13.sp)
-                    OutlinedTextField(geminiApiKey, { geminiApiKey = it; keySaved = false }, Modifier.fillMaxWidth(),
-                        singleLine = true, label = { Text("API key") }, visualTransformation = PasswordVisualTransformation())
-                    Action(if (keySaved) "Key saved" else "Save key") {
-                        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-                            .edit().putString("gemini_api_key", geminiApiKey.trim()).apply()
-                        keySaved = true
-                    }
-                }
             }
-            Button({ onToggleService(!isRunning) }, Modifier.fillMaxWidth().height(60.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = if (isRunning) Color(0xFFFF5470) else cyan)) {
-                Text(if (isRunning) "Stop" else "Start", color = Color.Black, fontSize = 18.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Action("🎯 Calibrate", Modifier.weight(1f)) { JarvisStateHub.recenter = true }
+                Action("📖 How to use", Modifier.weight(1f)) { manual = true }
+            }
+            Panel {
+                Text("SETUP", color = muted, fontSize = 12.sp)
+                Action("Allow floating cursor", onClick = onRequestOverlay)
+                Action("Turn on accessibility", onClick = onOpenAccessibility)
+            }
+            Panel {
+                Text("GEMINI VOICE", color = muted, fontSize = 12.sp)
+                OutlinedTextField(geminiApiKey, { geminiApiKey = it; keySaved = false }, Modifier.fillMaxWidth(),
+                    singleLine = true, label = { Text("API key") }, visualTransformation = PasswordVisualTransformation())
+                Action(if (keySaved) "✓ Key saved" else "Save key") {
+                    context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+                        .edit().putString("gemini_api_key", geminiApiKey.trim()).apply()
+                    keySaved = true
+                }
             }
         }
     }
